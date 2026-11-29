@@ -44,6 +44,19 @@ pub use wkt_view::WktViewArray;
 use crate::GeoArrowArray;
 
 /// Construct a new [GeoArrowArray] from an Arrow [Array] and [Field].
+///
+/// # Data type coercion
+///
+/// The concrete array type is chosen by calling [`GeoArrowType::from_arrow_field`] on `field`.
+/// That function does not require GeoArrow extension metadata (the `ARROW:extension:name` key)
+/// to be present. If the metadata is missing, the GeoArrow type is inferred from the field's
+/// Arrow data type, so this function applies data type coercion instead of returning an error.
+/// Only Point (`Struct` or `FixedSizeList` of `Float64`), WKB (`Binary`, `LargeBinary`,
+/// `BinaryView`) and WKT (`Utf8`, `LargeUtf8`, `Utf8View`) types can be inferred this way; any
+/// other data type without extension metadata results in an error.
+///
+/// To require extension metadata, check it yourself with [`GeoArrowType::from_extension_field`]
+/// before calling this function.
 pub fn from_arrow_array(
     array: &dyn Array,
     field: &Field,
