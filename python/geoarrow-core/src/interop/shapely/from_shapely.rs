@@ -12,9 +12,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 use pyo3::{IntoPyObjectExt, PyAny};
-use pyo3_geoarrow::{PyCoordType, PyCrs, PyEdges, PyGeoArray, PyGeoArrowResult};
+use pyo3_geoarrow::{PyCoordType, PyCrs, PyEdges, PyGeoArray, PyGeoArrowResult, PyGeoChunkedArray};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) enum ShapelyConversionMethod {
@@ -36,13 +36,103 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ShapelyConversionMethod {
     }
 }
 
-// TODO: support chunk_size parameter to create chunked arrays
+/// Convert Shapely geometries to GeoArrow.
+///
+/// If `chunk_size` is `None`, returns a `GeoArray`. Otherwise the input is split into
+/// slices of at most `chunk_size` geometries, each slice is converted independently, and a
+/// `GeoChunkedArray` is returned.
 #[pyfunction]
 #[pyo3(
-    signature = (input, *, crs = None, edges = None, method = ShapelyConversionMethod::Wkb, coord_type = None),
-    text_signature = "(input, *, crs = None, edges = None, method = 'wkb', coord_type = None)")
+    signature = (input, *, crs = None, edges = None, method = ShapelyConversionMethod::Wkb, coord_type = None, chunk_size = None),
+    text_signature = "(input, *, crs = None, edges = None, method = 'wkb', coord_type = None, chunk_size = None)")
 ]
 pub(crate) fn from_shapely(
+    py: Python,
+    input: &Bound<PyAny>,
+    crs: Option<PyCrs>,
+    edges: Option<PyEdges>,
+    method: ShapelyConversionMethod,
+    coord_type: Option<PyCoordType>,
+    chunk_size: Option<usize>,
+) -> PyGeoArrowResult<Py<PyAny>> {
+    match chunk_size {
+        None => {
+            let array = from_shapely_chunk(py, input, crs, edges, method, coord_type)?;
+            let array = downcast_if_wkb(py, array, method, coord_type)?;
+            Ok(array.into_py_any(py)?)
+        }
+        Some(chunk_size) => {
+            from_shapely_chunked(py, input, crs, edges, method, coord_type, chunk_size)
+        }
+    }
+}
+
+/// Convert `input` in slices of `chunk_size` and assemble the result into a chunked array.
+///
+/// Each chunk is converted without downcasting, and the downcast is applied once to the
+/// whole chunked array. Downcasting each chunk independently could produce chunks with
+/// different data types (e.g. `Point` for one chunk and `MultiPoint` for another), which
+/// cannot be combined into a single chunked array.
+fn from_shapely_chunked(
+    py: Python,
+    input: &Bound<PyAny>,
+    crs: Option<PyCrs>,
+    edges: Option<PyEdges>,
+    method: ShapelyConversionMethod,
+    coord_type: Option<PyCoordType>,
+    chunk_size: usize,
+) -> PyGeoArrowResult<Py<PyAny>> {
+    if chunk_size == 0 {
+        return Err(PyValueError::new_err("chunk_size must be greater than 0").into());
+    }
+
+    let len = input.len()?;
+
+    // Always produce at least one (possibly empty) chunk so that the chunked array has a
+    // data type.
+    let ranges: Vec<(usize, usize)> = if len == 0 {
+        vec![(0, 0)]
+    } else {
+        (0..len)
+            .step_by(chunk_size)
+            .map(|start| (start, (start + chunk_size).min(len)))
+            .collect()
+    };
+
+    let mut chunks = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let slice = PySlice::new(py, start as isize, end as isize, 1);
+        let mut chunk_input = input.get_item(slice)?;
+        // Slicing a list returns a list, which shapely functions do not accept as an
+        // array; convert to a numpy array so that behavior matches the unchunked path.
+        if chunk_input.is_instance_of::<PyList>() {
+            chunk_input = py
+                .import(intern!(py, "numpy"))?
+                .call_method1(intern!(py, "asarray"), (chunk_input,))?;
+        }
+        let chunk = from_shapely_chunk(py, &chunk_input, crs.clone(), edges, method, coord_type)?;
+        chunks.push(chunk.into_inner());
+    }
+
+    let chunked = PyGeoChunkedArray::from_arrays(chunks)?.into_bound_py_any(py)?;
+    match method {
+        ShapelyConversionMethod::Wkb => {
+            let kwargs = PyDict::new(py);
+            if let Some(ctype) = coord_type {
+                kwargs.set_item("coord_type", ctype)?;
+            }
+            Ok(chunked
+                .call_method(intern!(py, "downcast"), (), Some(&kwargs))?
+                .unbind())
+        }
+        // The ragged path already produces a native array type.
+        ShapelyConversionMethod::Ragged => Ok(chunked.unbind()),
+    }
+}
+
+/// Convert a single (unchunked) Shapely array. For the WKB method, the output is a generic
+/// geometry array that has not yet been downcast.
+fn from_shapely_chunk(
     py: Python,
     input: &Bound<PyAny>,
     crs: Option<PyCrs>,
@@ -53,6 +143,26 @@ pub(crate) fn from_shapely(
     match method {
         ShapelyConversionMethod::Wkb => from_shapely_via_wkb(py, input, crs, edges, coord_type),
         ShapelyConversionMethod::Ragged => from_shapely_via_ragged(py, input, crs, edges),
+    }
+}
+
+/// Apply the Python-exposed `downcast` method to the output of the WKB method.
+fn downcast_if_wkb<'py>(
+    py: Python<'py>,
+    array: PyGeoArray,
+    method: ShapelyConversionMethod,
+    coord_type: Option<PyCoordType>,
+) -> PyGeoArrowResult<Bound<'py, PyAny>> {
+    let py_geo_arr = array.into_bound_py_any(py)?;
+    match method {
+        ShapelyConversionMethod::Wkb => {
+            let kwargs = PyDict::new(py);
+            if let Some(ctype) = coord_type {
+                kwargs.set_item("coord_type", ctype)?;
+            }
+            Ok(py_geo_arr.call_method(intern!(py, "downcast"), (), Some(&kwargs))?)
+        }
+        ShapelyConversionMethod::Ragged => Ok(py_geo_arr),
     }
 }
 
@@ -69,17 +179,7 @@ fn from_shapely_via_wkb(
     let to_type = GeometryType::new(metadata)
         .with_coord_type(coord_type.map(|c| c.into()).unwrap_or_default());
     let geom_arr = geoarrow_array::cast::from_wkb(&wkb_arr, to_type.into())?;
-    let py_geo_arr = PyGeoArray::new(geom_arr).into_bound_py_any(py)?;
-
-    // Use the Python-exposed downcast method
-    let kwargs = PyDict::new(py);
-    if let Some(ctype) = coord_type {
-        kwargs.set_item("coord_type", ctype)?;
-    }
-
-    Ok(py_geo_arr
-        .call_method(intern!(py, "downcast"), (), Some(&kwargs))?
-        .extract()?)
+    Ok(PyGeoArray::new(geom_arr))
 }
 
 fn make_wkb_arr(

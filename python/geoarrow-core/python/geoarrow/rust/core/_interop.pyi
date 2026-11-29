@@ -9,7 +9,9 @@ from arro3.core.types import (
 )
 from ._array import GeoArray
 from ._array_reader import GeoArrayReader
+from ._chunked_array import GeoChunkedArray
 
+@overload
 def from_shapely(
     input: NDArray,
     *,
@@ -17,7 +19,27 @@ def from_shapely(
     edges: EdgesInput | None = None,
     method: Literal["wkb", "ragged"] = "wkb",
     coord_type: CoordTypeInput | None = None,
-) -> GeoArray:
+    chunk_size: None = None,
+) -> GeoArray: ...
+@overload
+def from_shapely(
+    input: NDArray,
+    *,
+    crs: CRSInput | None = None,
+    edges: EdgesInput | None = None,
+    method: Literal["wkb", "ragged"] = "wkb",
+    coord_type: CoordTypeInput | None = None,
+    chunk_size: int,
+) -> GeoChunkedArray: ...
+def from_shapely(
+    input: NDArray,
+    *,
+    crs: CRSInput | None = None,
+    edges: EdgesInput | None = None,
+    method: Literal["wkb", "ragged"] = "wkb",
+    coord_type: CoordTypeInput | None = None,
+    chunk_size: int | None = None,
+) -> GeoArray | GeoChunkedArray:
     """Convert the Shapely input into a native-typed GeoArrow array.
 
     Args:
@@ -26,9 +48,10 @@ def from_shapely(
         edges: The edge interpretation to assign to the output array.
         method: The method to use for conversion. Can be one of "wkb" (Well-Known Binary) or "ragged" (direct conversion to native GeoArrow types).
         coord_type: The coordinate type to assign to the output array. Defaults to "separated".
+        chunk_size: If provided, the input is converted in slices of at most this many geometries and a `GeoChunkedArray` is returned. This bounds the size of intermediate buffers and avoids creating a single very large array. If `None` (the default), a single `GeoArray` is returned. All chunks of the output share the same data type, determined from the entire input. With `method="ragged"`, every chunk must contain a single geometry type.
 
     Returns:
-        A GeoArrow array.
+        A `GeoArray`, or a `GeoChunkedArray` if `chunk_size` is provided.
     """
 
 @overload
